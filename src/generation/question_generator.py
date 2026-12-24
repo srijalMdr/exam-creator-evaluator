@@ -1,5 +1,7 @@
 """Chapter-grounded exam question generation using FAISS retrieval and Gemini."""
 
+import re
+
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -7,6 +9,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from config.settings import get_gemini_model
 from src.generation.gemini_client import get_gemini_client, invoke_structured
 from src.generation.schemas import (
+    BloomLevel,
     Difficulty,
     ExamGenerationRequest,
     ExamResult,
@@ -14,9 +17,24 @@ from src.generation.schemas import (
     Question,
     QuestionType,
     SourceReference,
+    enrich_question_for_evaluation,
     find_duplicate_questions,
 )
 from src.retrieval.vector_store import retrieve_relevant_chunks
+
+
+def _infer_chapter_label(source_name: str, metadata: dict) -> str | None:
+    """Best-effort chapter label from metadata or filename; never invent page numbers."""
+    raw = metadata.get("chapter")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+
+    stem = source_name.rsplit(".", 1)[0]
+    lowered = stem.lower().replace("_", " ").replace("-", " ")
+    match = re.search(r"chapter\s*(\d+[a-z]?)", lowered, flags=re.IGNORECASE)
+    if match:
+        return f"Chapter {match.group(1)}"
+    return None
 
 
 DIFFICULTY_GUIDELINES = {
@@ -39,20 +57,25 @@ QUESTION_TYPE_GUIDELINES = {
         "MCQ: Provide exactly 4 options labeled A, B, C, and D with distinct text. "
         "Exactly one option must be correct. Set correct_answer to the single letter "
         "(A, B, C, or D), include a clear explanation, and leave expected_answer and "
-        "marking_points null."
+        "marking_points null. Set rubric to a single criterion whose marks equal the "
+        "question marks (criterion_id like R1)."
     ),
     QuestionType.TRUE_FALSE: (
         "True/False: Write a clear factual statement grounded in the context. "
         "Set correct_answer to 'True' or 'False', include a clear explanation, and leave "
-        "options, expected_answer, and marking_points null."
+        "options, expected_answer, and marking_points null. Set rubric to a single criterion "
+        "whose marks equal the question marks (criterion_id like R1)."
     ),
     QuestionType.SHORT_ANSWER: (
         "Short Answer: Ask a concise question requiring roughly 1-2 lines of response. "
         "Set expected_answer and correct_answer to the concise model answer, provide "
         "marking_points whose individual marks add up exactly to the question's marks, "
+        "mirror those points in rubric with criterion_id values R1, R2, ..., "
         "include an explanation, and leave options null."
     ),
 }
+
+BLOOM_LEVELS_CSV = ", ".join(level.value for level in BloomLevel)
 
 
 def _build_chunk_registry(
@@ -70,18 +93,34 @@ def _build_chunk_registry(
         source_name = str(metadata.get("source") or "unknown_source").strip()
         raw_page = metadata.get("page")
         page_num = raw_page if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page >= 1 else None
+        chapter = _infer_chapter_label(source_name, metadata)
+        chunk_text = (doc.page_content or "").strip()
 
-        source_ref = SourceReference(source=source_name, page=page_num, chunk_id=chunk_id)
+        source_ref = SourceReference(
+            source=source_name,
+            page=page_num,
+            chunk_id=chunk_id,
+            chapter=chapter,
+            chunk_text=chunk_text or None,
+        )
         registry[chunk_id] = source_ref
 
         source_key = (source_name, page_num)
         if source_key not in seen_source_keys:
             seen_source_keys.add(source_key)
-            unique_sources.append(SourceReference(source=source_name, page=page_num, chunk_id=None))
+            unique_sources.append(
+                SourceReference(
+                    source=source_name,
+                    page=page_num,
+                    chunk_id=None,
+                    chapter=chapter,
+                )
+            )
 
         page_label = f"Page {page_num}" if page_num is not None else "Page: Not available"
+        chapter_label = f" | Chapter: {chapter}" if chapter else ""
         formatted_blocks.append(
-            f"[{chunk_id}] Source: {source_name} | {page_label}\n{doc.page_content.strip()}"
+            f"[{chunk_id}] Source: {source_name} | {page_label}{chapter_label}\n{chunk_text}"
         )
 
     return registry, unique_sources, "\n\n---\n\n".join(formatted_blocks)
@@ -120,12 +159,18 @@ def _build_generation_prompt(
 5. Use positive marks for every question (suggested: MCQ=1, True/False=1, Short Answer=2).
 6. For EVERY question, include at least one entry in `source_references` citing the exact `chunk_id` (e.g., C1), `source` filename, and `page` number from the context.
    - If a chunk says `Page: Not available`, set `page` to `null`. Never invent page numbers.
-7. Do NOT repeat the same question or ask the same fact in different wording.
-8. If the supplied context does NOT contain enough supported information to create {request.num_questions} unique, grounded questions:
+   - Leave `chunk_text` null; the application attaches the authoritative passage.
+7. Set `bloom_level` for every question to one of: {BLOOM_LEVELS_CSV}.
+8. Provide a `rubric` for every question. Rubric criterion marks must sum exactly to the question marks.
+   - MCQ and True/False: exactly one criterion.
+   - Short Answer: one criterion per marking point.
+9. Leave `objective_id` null (syllabus mapping happens after generation).
+10. Do NOT repeat the same question or ask the same fact in different wording.
+11. If the supplied context does NOT contain enough supported information to create {request.num_questions} unique, grounded questions:
    - Set `insufficient_context` to `true`.
    - Return only the questions genuinely supported by the context (possibly fewer than requested or empty).
    - Explain clearly in `context_message` why the full count could not be created.
-9. Otherwise, set `insufficient_context` to `false` and return exactly {request.num_questions} valid questions.
+12. Otherwise, set `insufficient_context` to `false` and return exactly {request.num_questions} valid questions.
 
 ## Retrieved Chapter Context
 {formatted_context}
@@ -195,9 +240,10 @@ def _ground_and_validate_questions(
                 f"Question '{question.question_id}' is missing valid source references."
             )
 
-        grounded_questions.append(
+        enriched = enrich_question_for_evaluation(
             question.model_copy(update={"source_references": verified_refs})
         )
+        grounded_questions.append(enriched)
 
     duplicates = find_duplicate_questions(grounded_questions)
     if duplicates:
@@ -237,8 +283,6 @@ def generate_exam(
         top_k=request.top_k,
     )
 
-    model_name = _resolve_model_name(client)
-
     if not retrieved_docs:
         return ExamResult(
             request=request,
@@ -247,7 +291,7 @@ def generate_exam(
             insufficient_context=True,
             message="No relevant chapter chunks were retrieved for the requested topic.",
             retrieved_sources=[],
-            model_name=model_name,
+            model_name=_resolve_model_name(client),
         )
 
     chunk_registry, unique_sources, formatted_context = _build_chunk_registry(retrieved_docs)
@@ -276,28 +320,20 @@ def generate_exam(
                 f"{len(grounded_questions)} grounded question(s)."
             )
         )
-        return ExamResult(
-            request=request,
-            questions=grounded_questions,
-            total_marks=sum(q.marks for q in grounded_questions),
-            insufficient_context=True,
-            message=message,
-            retrieved_sources=unique_sources,
-            model_name=_resolve_model_name(active_client),
-        )
-
-    if len(grounded_questions) != request.num_questions:
+    elif len(grounded_questions) != request.num_questions:
         raise ValueError(
             f"Gemini returned {len(grounded_questions)} questions, "
             f"but {request.num_questions} were requested and insufficient_context was False."
         )
+    else:
+        message = None
 
     return ExamResult(
         request=request,
         questions=grounded_questions,
         total_marks=sum(q.marks for q in grounded_questions),
-        insufficient_context=False,
-        message=None,
+        insufficient_context=payload.insufficient_context,
+        message=message,
         retrieved_sources=unique_sources,
         model_name=_resolve_model_name(active_client),
     )

@@ -1,1 +1,1 @@
-"""Answer checking, semantic evaluation, and report generation module."""
+"""Answer evaluation: syllabus mapping, grading, reports, and student records."""

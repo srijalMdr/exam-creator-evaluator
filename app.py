@@ -9,6 +9,7 @@ from src.ui.exam_ui import (
     format_user_error,
     render_answer_key,
     render_exam_preview,
+    render_syllabus_and_save_panel,
     run_exam_generation_pipeline,
 )
 
@@ -21,6 +22,22 @@ def _init_session_state() -> None:
         st.session_state.exam_filename = None
     if "exam_config_signature" not in st.session_state:
         st.session_state.exam_config_signature = None
+    if "syllabus_objectives" not in st.session_state:
+        st.session_state.syllabus_objectives = None
+    if "objective_mapping" not in st.session_state:
+        st.session_state.objective_mapping = None
+    if "pending_exam_id" not in st.session_state:
+        st.session_state.pending_exam_id = None
+    if "saved_exam" not in st.session_state:
+        st.session_state.saved_exam = None
+
+
+def _save_exam_to_mongo(saved_exam) -> None:
+    """Persist a finalized exam paper; surfaces configuration errors clearly."""
+    from src.evaluation.database import get_evaluation_database
+
+    db = get_evaluation_database()
+    db.save_exam(saved_exam)
 
 
 def main() -> None:
@@ -151,6 +168,10 @@ def main() -> None:
                     st.session_state.exam_result = result
                     st.session_state.exam_filename = uploaded_file.name
                     st.session_state.exam_config_signature = current_signature
+                    st.session_state.syllabus_objectives = None
+                    st.session_state.objective_mapping = None
+                    st.session_state.pending_exam_id = None
+                    st.session_state.saved_exam = None
                     if result.insufficient_context:
                         st.warning(
                             "Exam generated with fewer questions due to limited chapter context."
@@ -174,13 +195,22 @@ def main() -> None:
                 "Click **Generate Exam** to create a new exam with your updated settings."
             )
 
-        preview_tab, answer_key_tab = st.tabs(
-            ["Student Exam Preview", "Instructor Answer Key"]
+        preview_tab, answer_key_tab, save_tab = st.tabs(
+            ["Student Exam Preview", "Instructor Answer Key", "Syllabus & Save"]
         )
         with preview_tab:
             render_exam_preview(stored_result, stored_filename)
         with answer_key_tab:
             render_answer_key(stored_result)
+        with save_tab:
+            if stored_result.questions:
+                render_syllabus_and_save_panel(
+                    stored_result,
+                    stored_filename,
+                    save_callback=_save_exam_to_mongo,
+                )
+            else:
+                st.info("Generate grounded questions before syllabus mapping and save.")
 
 
 if __name__ == "__main__":

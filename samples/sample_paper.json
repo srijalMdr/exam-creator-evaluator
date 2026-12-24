@@ -1,0 +1,134 @@
+{
+  "exam_id": "exam_sample001",
+  "title": "Biology Chapter — Easy Exam",
+  "source_filename": "biology.pdf",
+  "created_at": "2026-03-24T00:00:00+00:00",
+  "request": {
+    "topic_query": "cell energy and photosynthesis",
+    "difficulty": "Easy",
+    "question_types": ["MCQ", "True/False", "Short Answer"],
+    "num_questions": 3,
+    "top_k": 4
+  },
+  "objectives": [
+    {
+      "objective_id": "O1",
+      "topic": "Cell energy",
+      "description": "Students explain how mitochondria produce ATP for cellular work."
+    },
+    {
+      "objective_id": "O2",
+      "topic": "Photosynthesis",
+      "description": "Students describe the inputs and products of photosynthesis."
+    }
+  ],
+  "questions": [
+    {
+      "question_id": "Q1",
+      "question_type": "MCQ",
+      "difficulty": "Easy",
+      "question_text": "Which organelle produces most of the cell's ATP?",
+      "marks": 1.0,
+      "correct_answer": "A",
+      "explanation": "Mitochondria generate ATP used as chemical energy.",
+      "source_references": [
+        {
+          "source": "biology.pdf",
+          "page": 3,
+          "chunk_id": "C1",
+          "chapter": "Chapter 3",
+          "chunk_text": "Mitochondria generate most of the cell's supply of ATP chemical energy."
+        }
+      ],
+      "objective_id": "O1",
+      "bloom_level": "Remember",
+      "rubric": [
+        {
+          "criterion_id": "R1",
+          "description": "Correct answer matching the answer key",
+          "marks": 1.0
+        }
+      ],
+      "options": [
+        {"label": "A", "text": "Mitochondria"},
+        {"label": "B", "text": "Ribosome"},
+        {"label": "C", "text": "Golgi apparatus"},
+        {"label": "D", "text": "Lysosome"}
+      ],
+      "expected_answer": null,
+      "marking_points": null
+    },
+    {
+      "question_id": "Q2",
+      "question_type": "True/False",
+      "difficulty": "Easy",
+      "question_text": "Photosynthesis produces glucose using sunlight.",
+      "marks": 1.0,
+      "correct_answer": "True",
+      "explanation": "Stated directly in the notes.",
+      "source_references": [
+        {
+          "source": "notes.txt",
+          "page": null,
+          "chunk_id": "C2",
+          "chapter": null,
+          "chunk_text": "Photosynthesis uses sunlight, water, and carbon dioxide to produce glucose."
+        }
+      ],
+      "objective_id": "O2",
+      "bloom_level": "Remember",
+      "rubric": [
+        {
+          "criterion_id": "R1",
+          "description": "Correct True/False judgment",
+          "marks": 1.0
+        }
+      ],
+      "options": null,
+      "expected_answer": null,
+      "marking_points": null
+    },
+    {
+      "question_id": "Q3",
+      "question_type": "Short Answer",
+      "difficulty": "Easy",
+      "question_text": "State the inputs and product of photosynthesis.",
+      "marks": 2.0,
+      "correct_answer": "Photosynthesis uses sunlight, water, and CO2 to produce glucose.",
+      "explanation": "Directly stated in the notes.",
+      "source_references": [
+        {
+          "source": "notes.txt",
+          "page": null,
+          "chunk_id": "C2",
+          "chapter": null,
+          "chunk_text": "Photosynthesis uses sunlight, water, and carbon dioxide to produce glucose."
+        }
+      ],
+      "objective_id": "O2",
+      "bloom_level": "Understand",
+      "rubric": [
+        {
+          "criterion_id": "R1",
+          "description": "Mentions sunlight, water, and carbon dioxide",
+          "marks": 1.0
+        },
+        {
+          "criterion_id": "R2",
+          "description": "Mentions glucose as the product",
+          "marks": 1.0
+        }
+      ],
+      "options": null,
+      "expected_answer": "It uses sunlight, water, and carbon dioxide to create glucose.",
+      "marking_points": [
+        {"point": "Mentions sunlight, water, and carbon dioxide", "marks": 1.0},
+        {"point": "Mentions glucose as the product", "marks": 1.0}
+      ]
+    }
+  ],
+  "total_marks": 4.0,
+  "model_name": "gemini-3.5-flash",
+  "insufficient_context": false,
+  "message": null
+}

@@ -1,4 +1,4 @@
-"""Pydantic schemas for exam generation and future Day 2 answer evaluation."""
+"""Pydantic schemas for exam generation and Day 2 answer evaluation."""
 
 from enum import Enum
 import math
@@ -22,6 +22,17 @@ class QuestionType(str, Enum):
     MCQ = "MCQ"
     TRUE_FALSE = "True/False"
     SHORT_ANSWER = "Short Answer"
+
+
+class BloomLevel(str, Enum):
+    """Bloom's taxonomy cognitive levels used for generation and grading depth."""
+
+    REMEMBER = "Remember"
+    UNDERSTAND = "Understand"
+    APPLY = "Apply"
+    ANALYZE = "Analyze"
+    EVALUATE = "Evaluate"
+    CREATE = "Create"
 
 
 def _normalize_question_text(text: str) -> str:
@@ -62,6 +73,14 @@ class SourceReference(BaseModel):
         default=None,
         description="Retrieved chunk identifier such as 'C1'.",
     )
+    chapter: str | None = Field(
+        default=None,
+        description="Chapter label when known from metadata or filename heuristics.",
+    )
+    chunk_text: str | None = Field(
+        default=None,
+        description="Cited supporting passage text used later as grading evidence.",
+    )
 
     @field_validator("source")
     @classmethod
@@ -71,9 +90,9 @@ class SourceReference(BaseModel):
             raise ValueError("source filename cannot be empty.")
         return cleaned
 
-    @field_validator("chunk_id")
+    @field_validator("chunk_id", "chapter", "chunk_text")
     @classmethod
-    def validate_chunk_id(cls, value: str | None) -> str | None:
+    def validate_optional_strings(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
@@ -117,6 +136,45 @@ class MarkingPoint(BaseModel):
         return value
 
 
+class RubricCriterion(BaseModel):
+    """Single rubric criterion; marks across criteria must sum to the question max."""
+
+    criterion_id: str = Field(..., min_length=1, description="Unique id within the question.")
+    description: str = Field(..., min_length=1)
+    marks: float = Field(..., gt=0)
+
+    @field_validator("criterion_id", "description")
+    @classmethod
+    def validate_non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Rubric criterion fields cannot be blank.")
+        return cleaned
+
+    @field_validator("marks")
+    @classmethod
+    def validate_finite_marks(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("Rubric criterion marks must be a finite positive number.")
+        return value
+
+
+class LearningObjective(BaseModel):
+    """Syllabus learning objective mapped to exam questions."""
+
+    objective_id: str = Field(..., min_length=1)
+    topic: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1)
+
+    @field_validator("objective_id", "topic", "description")
+    @classmethod
+    def validate_non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Learning objective fields cannot be blank.")
+        return cleaned
+
+
 class Question(BaseModel):
     """Validated exam question reusable for Day 2 answer evaluation."""
 
@@ -124,10 +182,24 @@ class Question(BaseModel):
     question_type: QuestionType
     difficulty: Difficulty
     question_text: str = Field(..., min_length=1)
-    marks: float = Field(..., gt=0)
+    marks: float = Field(..., gt=0, description="Maximum marks for this question.")
     correct_answer: str = Field(..., min_length=1)
     explanation: str = Field(..., min_length=1)
     source_references: list[SourceReference] = Field(..., min_length=1)
+
+    # Evaluation enrichment fields (filled during/after generation before save)
+    objective_id: str | None = Field(
+        default=None,
+        description="Mapped syllabus objective id; required before the exam is saved.",
+    )
+    bloom_level: BloomLevel | None = Field(
+        default=None,
+        description="Bloom taxonomy level guiding grading depth.",
+    )
+    rubric: list[RubricCriterion] | None = Field(
+        default=None,
+        description="Per-criterion rubric; must sum to marks. MCQ/True-False use one criterion.",
+    )
 
     # Type-specific fields
     options: list[MCQOption] | None = Field(
@@ -192,6 +264,9 @@ class Question(BaseModel):
             if self.expected_answer is not None or self.marking_points is not None:
                 raise ValueError("MCQ questions must not define expected_answer or marking_points.")
 
+            if self.rubric is not None and len(self.rubric) != 1:
+                raise ValueError("MCQ questions must have exactly one rubric criterion.")
+
         elif self.question_type == QuestionType.TRUE_FALSE:
             normalized_answer = self.correct_answer.strip().lower()
             if normalized_answer not in {"true", "false"}:
@@ -205,20 +280,42 @@ class Question(BaseModel):
                     "True/False questions must not define expected_answer or marking_points."
                 )
 
+            if self.rubric is not None and len(self.rubric) != 1:
+                raise ValueError("True/False questions must have exactly one rubric criterion.")
+
         elif self.question_type == QuestionType.SHORT_ANSWER:
             if self.options:
                 raise ValueError("Short Answer questions must not include MCQ options.")
             if not self.expected_answer:
                 raise ValueError("Short Answer questions must include an expected_answer.")
-            if not self.marking_points:
-                raise ValueError("Short Answer questions must include at least one marking point.")
-
-            points_total = sum(point.marks for point in self.marking_points)
-            if not math.isclose(points_total, self.marks, rel_tol=1e-6, abs_tol=1e-6):
+            if not self.marking_points and not self.rubric:
                 raise ValueError(
-                    f"Short Answer marking_points total ({points_total}) must equal "
-                    f"question marks ({self.marks})."
+                    "Short Answer questions must include marking_points or a rubric."
                 )
+
+            if self.marking_points:
+                points_total = sum(point.marks for point in self.marking_points)
+                if not math.isclose(points_total, self.marks, rel_tol=1e-6, abs_tol=1e-6):
+                    raise ValueError(
+                        f"Short Answer marking_points total ({points_total}) must equal "
+                        f"question marks ({self.marks})."
+                    )
+
+        if self.rubric is not None:
+            criterion_ids = [item.criterion_id for item in self.rubric]
+            if len(criterion_ids) != len(set(criterion_ids)):
+                raise ValueError("Rubric criterion_id values must be unique within a question.")
+            rubric_total = sum(item.marks for item in self.rubric)
+            if not math.isclose(rubric_total, self.marks, rel_tol=1e-6, abs_tol=1e-6):
+                raise ValueError(
+                    f"Rubric marks total ({rubric_total}) must equal question marks ({self.marks})."
+                )
+
+        if self.objective_id is not None:
+            cleaned_objective = self.objective_id.strip()
+            if not cleaned_objective:
+                raise ValueError("objective_id cannot be blank when provided.")
+            self.objective_id = cleaned_objective
 
         return self
 
@@ -282,6 +379,18 @@ class ExamResult(BaseModel):
     message: str | None = None
     retrieved_sources: list[SourceReference] = Field(default_factory=list)
     model_name: str = Field(..., min_length=1)
+    exam_id: str | None = Field(
+        default=None,
+        description="Unique exam id assigned when the paper is finalized/saved.",
+    )
+    objectives: list[LearningObjective] = Field(
+        default_factory=list,
+        description="Syllabus objectives mapped onto questions before save.",
+    )
+    source_filename: str | None = Field(
+        default=None,
+        description="Original uploaded chapter filename.",
+    )
 
     @model_validator(mode="after")
     def validate_exam_integrity(self) -> "ExamResult":
@@ -317,4 +426,56 @@ class ExamResult(BaseModel):
                     f"but received {len(self.questions)}."
                 )
 
+        if self.exam_id is not None and not self.exam_id.strip():
+            raise ValueError("exam_id cannot be blank when provided.")
+
+        objective_ids = [obj.objective_id for obj in self.objectives]
+        if len(objective_ids) != len(set(objective_ids)):
+            raise ValueError("Learning objective ids must be unique.")
+
         return self
+
+
+def default_bloom_for_difficulty(difficulty: Difficulty) -> BloomLevel:
+    """Map exam difficulty to a sensible default Bloom level."""
+    if difficulty == Difficulty.EASY:
+        return BloomLevel.REMEMBER
+    if difficulty == Difficulty.MEDIUM:
+        return BloomLevel.APPLY
+    return BloomLevel.ANALYZE
+
+
+def build_rubric_for_question(question: Question) -> list[RubricCriterion]:
+    """Derive a complete rubric from existing marking points or a single correctness criterion."""
+    if question.rubric:
+        return [item.model_copy() for item in question.rubric]
+
+    if question.question_type == QuestionType.SHORT_ANSWER and question.marking_points:
+        return [
+            RubricCriterion(
+                criterion_id=f"R{idx}",
+                description=point.point,
+                marks=point.marks,
+            )
+            for idx, point in enumerate(question.marking_points, start=1)
+        ]
+
+    return [
+        RubricCriterion(
+            criterion_id="R1",
+            description="Correct answer matching the answer key",
+            marks=question.marks,
+        )
+    ]
+
+
+def enrich_question_for_evaluation(question: Question) -> Question:
+    """Ensure bloom_level and rubric are present for saving and grading."""
+    updates: dict = {}
+    if question.bloom_level is None:
+        updates["bloom_level"] = default_bloom_for_difficulty(question.difficulty)
+    if question.rubric is None:
+        updates["rubric"] = build_rubric_for_question(question)
+    if not updates:
+        return question
+    return question.model_copy(update=updates)

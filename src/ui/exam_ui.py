@@ -7,14 +7,22 @@ import streamlit as st
 
 from src.document.chunker import split_documents
 from src.document.loader import load_document
+from src.evaluation.loader import exam_to_paper_json
+from src.evaluation.schemas import SavedExam, build_saved_exam, new_exam_id
+from src.evaluation.syllabus import (
+    apply_objective_mapping,
+    extract_objectives,
+    map_questions_to_objectives,
+)
+from src.formatting import format_marks, format_source_references
 from src.generation.question_generator import generate_exam
 from src.generation.schemas import (
     Difficulty,
     ExamGenerationRequest,
     ExamResult,
+    LearningObjective,
     Question,
     QuestionType,
-    SourceReference,
 )
 from src.retrieval.vector_store import build_vector_store
 
@@ -22,22 +30,31 @@ from src.retrieval.vector_store import build_vector_store
 DEFAULT_TOPIC_QUERY = "Key concepts, definitions, relationships, and main ideas"
 
 
-def format_marks(value: float) -> str:
-    """Format a mark value cleanly (e.g., 1 mark, 2 marks, 1.5 marks)."""
-    display = int(value) if float(value).is_integer() else round(value, 2)
-    unit = "mark" if value == 1 else "marks"
-    return f"{display} {unit}"
-
-
-def format_source_references(references: list[SourceReference]) -> str:
-    """Format verified source references without inventing missing page numbers."""
-    parts: list[str] = []
-    for ref in references:
-        if ref.page is not None:
-            parts.append(f"{ref.source} (Page {ref.page})")
-        else:
-            parts.append(ref.source)
-    return ", ".join(parts) if parts else "Not available"
+def prepare_exam_for_save(
+    result: ExamResult,
+    *,
+    filename: str,
+    objectives: list[LearningObjective],
+    objective_mapping: dict[str, str],
+    exam_id: str | None = None,
+) -> SavedExam:
+    """Attach objective mapping, ensure rubrics/Bloom, and build a SavedExam paper."""
+    mapped_questions = apply_objective_mapping(result.questions, objective_mapping)
+    enriched_result = result.model_copy(
+        update={
+            "questions": mapped_questions,
+            "objectives": objectives,
+            "source_filename": filename,
+            "exam_id": exam_id or new_exam_id(),
+        }
+    )
+    return build_saved_exam(
+        exam_result=enriched_result,
+        title=build_exam_title(filename, result.request.difficulty),
+        source_filename=filename,
+        objectives=objectives,
+        exam_id=enriched_result.exam_id,
+    )
 
 
 def build_exam_title(filename: str, difficulty: Difficulty) -> str:
@@ -201,6 +218,14 @@ def render_exam_preview(result: ExamResult, filename: str) -> None:
 
             st.write(question.question_text)
 
+            meta_bits = []
+            if question.bloom_level:
+                meta_bits.append(f"Bloom: {question.bloom_level.value}")
+            if question.objective_id:
+                meta_bits.append(f"Objective: {question.objective_id}")
+            if meta_bits:
+                st.caption(" · ".join(meta_bits))
+
             if question.question_type == QuestionType.MCQ and question.options:
                 for option in question.options:
                     st.markdown(f"- **{option.label}.** {option.text}")
@@ -210,6 +235,10 @@ def render_exam_preview(result: ExamResult, filename: str) -> None:
                 st.caption("Expected response length: approximately 1–2 lines.")
 
             st.caption(f"Source: {format_source_references(question.source_references)}")
+            for ref in question.source_references:
+                if ref.chunk_text:
+                    with st.expander(f"Supporting passage ({ref.chunk_id or 'chunk'})", expanded=False):
+                        st.write(ref.chunk_text)
 
 
 def render_answer_key(result: ExamResult) -> None:
@@ -247,5 +276,134 @@ def render_answer_key(result: ExamResult) -> None:
                             f"- {point.point} ({format_marks(point.marks)})"
                         )
 
+            if question.bloom_level:
+                st.caption(f"Bloom level: {question.bloom_level.value}")
+            if question.objective_id:
+                st.caption(f"Objective: {question.objective_id}")
+            if question.rubric:
+                st.markdown("**Rubric:**")
+                for item in question.rubric:
+                    st.markdown(
+                        f"- `{item.criterion_id}` {item.description} "
+                        f"({format_marks(item.marks)})"
+                    )
+
             st.markdown(f"**Explanation:** {question.explanation}")
             st.caption(f"Source: {format_source_references(question.source_references)}")
+            for ref in question.source_references:
+                if ref.chunk_text:
+                    with st.expander(f"Cited chunk ({ref.chunk_id or 'chunk'})", expanded=False):
+                        st.write(ref.chunk_text)
+
+
+def render_syllabus_and_save_panel(
+    result: ExamResult,
+    filename: str,
+    *,
+    save_callback=None,
+) -> SavedExam | None:
+    """Syllabus upload/paste, objective mapping review, paper.json + MongoDB save."""
+    st.subheader("Step 2: Syllabus objectives & save exam")
+    st.write(
+        "Paste or upload syllabus text, extract objectives, review the question mapping, "
+        "then download `paper.json` and optionally save to MongoDB."
+    )
+
+    syllabus_upload = st.file_uploader(
+        "Upload syllabus (TXT)",
+        type=["txt"],
+        key="syllabus_uploader",
+    )
+    syllabus_text = st.text_area(
+        "Or paste syllabus text",
+        height=160,
+        key="syllabus_text_area",
+    )
+    if syllabus_upload is not None:
+        try:
+            syllabus_text = syllabus_upload.getvalue().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            st.error("Syllabus file must be UTF-8 text.")
+            return None
+
+    if st.button("Extract objectives & map questions", key="extract_objectives_button"):
+        try:
+            objectives = extract_objectives(syllabus_text)
+            mapping = map_questions_to_objectives(result.questions, objectives)
+        except Exception as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.syllabus_objectives = objectives
+            st.session_state.objective_mapping = mapping
+            st.success(f"Extracted {len(objectives)} objective(s). Review the mapping below.")
+
+    objectives: list[LearningObjective] = st.session_state.get("syllabus_objectives") or []
+    mapping: dict[str, str] = dict(st.session_state.get("objective_mapping") or {})
+
+    if not objectives:
+        st.info("Extract syllabus objectives before saving the exam.")
+        return None
+
+    st.markdown("**Learning objectives**")
+    for obj in objectives:
+        st.markdown(f"- `{obj.objective_id}` **{obj.topic}** — {obj.description}")
+
+    st.markdown("**Question → objective mapping (editable)**")
+    objective_ids = [obj.objective_id for obj in objectives]
+    revised_mapping: dict[str, str] = {}
+    for question in result.questions:
+        default_idx = 0
+        current = mapping.get(question.question_id, objective_ids[0])
+        if current in objective_ids:
+            default_idx = objective_ids.index(current)
+        chosen = st.selectbox(
+            f"{question.question_id}: {question.question_text[:80]}",
+            options=objective_ids,
+            index=default_idx,
+            key=f"obj_map_{question.question_id}",
+            format_func=lambda oid: next(
+                (f"{o.objective_id} — {o.topic}" for o in objectives if o.objective_id == oid),
+                oid,
+            ),
+        )
+        revised_mapping[question.question_id] = chosen
+
+    st.session_state.objective_mapping = revised_mapping
+
+    try:
+        saved = prepare_exam_for_save(
+            result,
+            filename=filename,
+            objectives=objectives,
+            objective_mapping=revised_mapping,
+            exam_id=st.session_state.get("pending_exam_id"),
+        )
+    except Exception as exc:
+        st.error(str(exc))
+        return None
+
+    st.session_state.pending_exam_id = saved.exam_id
+    st.caption(f"Exam id: `{saved.exam_id}`")
+
+    paper_json = exam_to_paper_json(saved)
+    st.download_button(
+        "Download paper.json",
+        data=paper_json,
+        file_name=f"{saved.exam_id}_paper.json",
+        mime="application/json",
+        key="download_paper_json",
+    )
+
+    if st.button("Save exam to MongoDB", type="primary", key="save_exam_mongo"):
+        if save_callback is None:
+            st.error("MongoDB save is not configured.")
+            return saved
+        try:
+            save_callback(saved)
+        except Exception as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Saved exam `{saved.exam_id}` to MongoDB.")
+            st.session_state.saved_exam = saved
+    return saved
+

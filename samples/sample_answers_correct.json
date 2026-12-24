@@ -1,0 +1,11 @@
+{
+  "exam_id": "exam_sample001",
+  "answers": [
+    {"question_id": "Q1", "answer_text": "A"},
+    {"question_id": "Q2", "answer_text": "True"},
+    {
+      "question_id": "Q3",
+      "answer_text": "Photosynthesis needs sunlight, water, and carbon dioxide and makes glucose."
+    }
+  ]
+}

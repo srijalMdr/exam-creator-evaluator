@@ -203,16 +203,22 @@ def test_session_state_and_answer_key_separation():
     at.run(timeout=15)
 
     assert not at.exception
-    assert len(at.tabs) == 2
+    assert len(at.tabs) == 3
+    assert [tab.label for tab in at.tabs] == [
+        "Student Exam Preview",
+        "Instructor Answer Key",
+        "Syllabus & Save",
+    ]
 
     preview_text = _collect_tab_text(at.tabs[0])
     answer_key_text = _collect_tab_text(at.tabs[1])
+    syllabus_text = _collect_tab_text(at.tabs[2])
 
     # Student preview contains questions, options, marks, and source references.
     assert "Biology Ch1 — Medium Exam" in preview_text
     assert "Which organelle generates most ATP in the cell?" in preview_text
     assert "Mitochondria" in preview_text
-    assert "biology_ch1.pdf (Page 3)" in preview_text
+    assert "biology_ch1.pdf · Page 3" in preview_text
     assert "notes.txt" in preview_text
 
     # Student preview MUST NOT leak answers, marking points, or explanations.
@@ -233,7 +239,11 @@ def test_session_state_and_answer_key_separation():
     assert "MARKING_MARKER_ATP" in answer_key_text
     assert "MARKING_MARKER_ENERGY" in answer_key_text
     assert "A. Mitochondria" in answer_key_text
-    assert "biology_ch1.pdf (Page 3)" in answer_key_text
+    assert "biology_ch1.pdf · Page 3" in answer_key_text
+
+    # Syllabus & Save tab prompts for objectives before save.
+    assert "Syllabus objectives & save exam" in syllabus_text
+    assert "Extract syllabus objectives before saving the exam." in syllabus_text
 
     # Changing a sidebar control keeps the old exam visible with a clear stale notice.
     at.selectbox(key="difficulty_select").set_value(Difficulty.HARD).run(timeout=15)
@@ -253,7 +263,7 @@ def test_formatting_and_error_handling():
         SourceReference(source="chapter.pdf", page=4),
         SourceReference(source="notes.txt", page=None),
     ]
-    assert format_source_references(refs) == "chapter.pdf (Page 4), notes.txt"
+    assert format_source_references(refs) == "chapter.pdf · Page 4, notes.txt"
 
     assert "api key" in format_user_error(ValueError("GEMINI_API_KEY is not configured.")).lower()
     assert "rate limit" in format_user_error(RuntimeError("429 RESOURCE_EXHAUSTED quota")).lower()
