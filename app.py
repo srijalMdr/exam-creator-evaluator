@@ -1,14 +1,17 @@
-"""Streamlit web interface for the AI Exam Creator (Day 1)."""
+"""Streamlit web interface for the AI Exam Creator & Answer Evaluator."""
 
+from pydantic import ValidationError
 import streamlit as st
 
+from src.evaluation.evaluator import evaluate_exam_submission
+from src.evaluation.schemas import StudentAnswer, StudentSubmission
 from src.generation.schemas import Difficulty, QuestionType
 from src.ui.exam_ui import (
     DEFAULT_TOPIC_QUERY,
     build_config_signature,
     format_user_error,
-    render_answer_key,
-    render_exam_preview,
+    render_evaluation_report,
+    render_student_exam_form,
     run_exam_generation_pipeline,
 )
 
@@ -21,6 +24,22 @@ def _init_session_state() -> None:
         st.session_state.exam_filename = None
     if "exam_config_signature" not in st.session_state:
         st.session_state.exam_config_signature = None
+    if "exam_version" not in st.session_state:
+        st.session_state.exam_version = 0
+    if "student_answers" not in st.session_state:
+        st.session_state.student_answers = {}
+    if "evaluation_report" not in st.session_state:
+        st.session_state.evaluation_report = None
+
+
+def _reset_submission_state() -> None:
+    """Clear stale student answers and evaluation results for a newly generated exam."""
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith("student_answer_"):
+            del st.session_state[key]
+    st.session_state.student_answers = {}
+    st.session_state.evaluation_report = None
+    st.session_state.exam_version += 1
 
 
 def main() -> None:
@@ -147,10 +166,11 @@ def main() -> None:
                 except Exception as exc:
                     st.error(format_user_error(exc))
                 else:
-                    # Replace the previous exam only after generation succeeds.
+                    # Replace the previous exam and clear stale answers/reports only after success.
                     st.session_state.exam_result = result
                     st.session_state.exam_filename = uploaded_file.name
                     st.session_state.exam_config_signature = current_signature
+                    _reset_submission_state()
                     if result.insufficient_context:
                         st.warning(
                             "Exam generated with fewer questions due to limited chapter context."
@@ -163,6 +183,7 @@ def main() -> None:
     stored_result = st.session_state.exam_result
     stored_filename = st.session_state.exam_filename
     stored_signature = st.session_state.exam_config_signature
+    stored_report = st.session_state.evaluation_report
 
     if stored_result is not None and stored_filename is not None:
         st.divider()
@@ -174,13 +195,40 @@ def main() -> None:
                 "Click **Generate Exam** to create a new exam with your updated settings."
             )
 
-        preview_tab, answer_key_tab = st.tabs(
-            ["Student Exam Preview", "Instructor Answer Key"]
-        )
-        with preview_tab:
-            render_exam_preview(stored_result, stored_filename)
-        with answer_key_tab:
-            render_answer_key(stored_result)
+        if stored_report is not None:
+            preview_container, report_tab = st.tabs(
+                ["Student Exam Preview", "Evaluation Report"]
+            )
+        else:
+            preview_container = st.container()
+            report_tab = None
+
+        with preview_container:
+            submitted, answers_by_qid = render_student_exam_form(
+                stored_result,
+                stored_filename,
+                exam_version=st.session_state.exam_version,
+            )
+            if submitted:
+                try:
+                    submission = StudentSubmission(
+                        answers=[
+                            StudentAnswer(question_id=qid, answer=ans)
+                            for qid, ans in answers_by_qid.items()
+                        ]
+                    )
+                    with st.spinner("Evaluating your answers..."):
+                        report = evaluate_exam_submission(stored_result, submission)
+                except (ValueError, ValidationError) as exc:
+                    st.error(format_user_error(exc))
+                else:
+                    st.session_state.student_answers = answers_by_qid
+                    st.session_state.evaluation_report = report
+                    st.rerun()
+
+        if report_tab is not None and stored_report is not None:
+            with report_tab:
+                render_evaluation_report(stored_report, stored_result)
 
 
 if __name__ == "__main__":

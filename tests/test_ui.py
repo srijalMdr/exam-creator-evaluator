@@ -7,6 +7,11 @@ from langchain_core.documents import Document
 from pydantic import ValidationError
 from streamlit.testing.v1 import AppTest
 
+from src.evaluation.schemas import (
+    GeminiBatchEvaluationPayload,
+    GeminiMarkingPointScore,
+    GeminiShortAnswerGrade,
+)
 from src.generation.schemas import (
     Difficulty,
     ExamGenerationRequest,
@@ -105,8 +110,8 @@ def _sample_exam_result() -> ExamResult:
     )
 
 
-def _collect_tab_text(tab_node) -> str:
-    """Collect visible text strings rendered inside a Streamlit tab."""
+def _collect_rendered_text(tab_node) -> str:
+    """Collect visible text strings rendered by a Streamlit app or tab."""
     chunks: list[str] = []
     for attr in ("markdown", "caption", "warning", "info", "success", "error", "subheader"):
         for element in getattr(tab_node, attr, []):
@@ -182,7 +187,7 @@ def test_pipeline_integrates_existing_backend():
     print("Backend pipeline integration test passed!")
 
 
-def test_session_state_and_answer_key_separation():
+def test_student_preview_before_submission_has_no_tabs_or_answers():
     result = _sample_exam_result()
     at = AppTest.from_file(APP_PATH)
     at.session_state["exam_result"] = result
@@ -203,10 +208,9 @@ def test_session_state_and_answer_key_separation():
     at.run(timeout=15)
 
     assert not at.exception
-    assert len(at.tabs) == 2
+    assert len(at.tabs) == 0
 
-    preview_text = _collect_tab_text(at.tabs[0])
-    answer_key_text = _collect_tab_text(at.tabs[1])
+    preview_text = _collect_rendered_text(at)
 
     # Student preview contains questions, options, marks, and source references.
     assert "Biology Ch1 — Medium Exam" in preview_text
@@ -221,19 +225,12 @@ def test_session_state_and_answer_key_separation():
     assert "SECRET_MARKER_SA" not in preview_text
     assert "EXPECTED_MARKER_SA" not in preview_text
     assert "MARKING_MARKER_ATP" not in preview_text
+    assert "MARKING_MARKER_ENERGY" not in preview_text
     assert "Correct option:" not in preview_text
     assert "Correct answer:" not in preview_text
+    assert "Expected answer:" not in preview_text
 
-    # Separate Instructor Answer Key tab contains all answers, criteria, and sources.
-    assert "Instructor Answer Key" in answer_key_text
-    assert "SECRET_MARKER_MCQ" in answer_key_text
-    assert "SECRET_MARKER_TF" in answer_key_text
-    assert "SECRET_MARKER_SA" in answer_key_text
-    assert "EXPECTED_MARKER_SA" in answer_key_text
-    assert "MARKING_MARKER_ATP" in answer_key_text
-    assert "MARKING_MARKER_ENERGY" in answer_key_text
-    assert "A. Mitochondria" in answer_key_text
-    assert "biology_ch1.pdf (Page 3)" in answer_key_text
+    assert "Instructor Answer Key" not in preview_text
 
     # Changing a sidebar control keeps the old exam visible with a clear stale notice.
     at.selectbox(key="difficulty_select").set_value(Difficulty.HARD).run(timeout=15)
@@ -241,7 +238,7 @@ def test_session_state_and_answer_key_separation():
     assert at.session_state["exam_result"] is not None
     assert any("previously generated exam" in info.value.lower() for info in at.info)
 
-    print("Session state and answer key separation test passed!")
+    print("Student preview before submission test passed!")
 
 
 def test_formatting_and_error_handling():
@@ -277,10 +274,536 @@ def test_formatting_and_error_handling():
     print("Formatting and error handling test passed!")
 
 
+def test_student_submission_and_evaluation_report_ui():
+    result = _sample_exam_result()
+    fake_payload = GeminiBatchEvaluationPayload(
+        evaluations=[
+            GeminiShortAnswerGrade(
+                question_id="Q3",
+                marking_point_scores=[
+                    GeminiMarkingPointScore(
+                        point="MARKING_MARKER_ATP: Mentions ATP",
+                        awarded_marks=1.0,
+                        met=True,
+                        feedback="Covered ATP production.",
+                    ),
+                    GeminiMarkingPointScore(
+                        point="MARKING_MARKER_ENERGY: Mentions energy",
+                        awarded_marks=0.5,
+                        met=False,
+                        feedback="Mentioned energy implicitly.",
+                    ),
+                ],
+                awarded_marks=1.5,
+                feedback="Good partial answer.",
+                deduction_explanation="Missing clear energy phrasing.",
+            )
+        ]
+    )
+
+    at = AppTest.from_file(APP_PATH)
+    at.session_state["exam_result"] = result
+    at.session_state["exam_filename"] = "biology_ch1.pdf"
+    at.session_state["exam_config_signature"] = build_config_signature(
+        filename=None,
+        file_size=None,
+        topic_query=DEFAULT_TOPIC_QUERY,
+        difficulty=Difficulty.MEDIUM,
+        question_types=[
+            QuestionType.MCQ,
+            QuestionType.TRUE_FALSE,
+            QuestionType.SHORT_ANSWER,
+        ],
+        num_questions=5,
+        top_k=6,
+    )
+    at.run(timeout=15)
+    assert not at.exception
+    assert len(at.tabs) == 0
+
+    # Answer Q1 (correct), leave Q2 unanswered, answer Q3 (short answer).
+    at.radio(key="student_answer_0_Q1").set_value("A")
+    at.text_area(key="student_answer_0_Q3").set_value("Mitochondria make ATP.")
+
+    submit_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    assert len(submit_buttons) == 1
+
+    with patch(
+        "src.evaluation.evaluator.invoke_structured", return_value=fake_payload
+    ) as mock_invoke, patch(
+        "src.evaluation.evaluator.get_gemini_client"
+    ) as mock_client:
+        mock_client.return_value.model = "mock-gemini"
+        submit_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    mock_invoke.assert_called_once()
+
+    # Submission displays exactly the student preview and evaluation report tabs.
+    assert len(at.tabs) == 2
+    assert [tab.label for tab in at.tabs] == [
+        "Student Exam Preview",
+        "Evaluation Report",
+    ]
+    preview_text = _collect_rendered_text(at.tabs[0])
+    report_text = _collect_rendered_text(at.tabs[1])
+
+    # Student preview tab remains completely free of answers/criteria before and after submit.
+    assert "SECRET_MARKER_MCQ" not in preview_text
+    assert "EXPECTED_MARKER_SA" not in preview_text
+    assert "MARKING_MARKER_ATP" not in preview_text
+    assert "MARKING_MARKER_ENERGY" not in preview_text
+    assert "Correct option:" not in preview_text
+    assert "Correct answer:" not in preview_text
+    assert "Expected answer:" not in preview_text
+
+    # Report shows total score, unanswered indicator, correct/expected answers, partial marks, and explanations.
+    assert "Evaluation Report" in report_text
+    assert "2.5 / 4 marks" in report_text
+    assert "62.5%" in report_text
+    assert "Unanswered" in report_text
+    assert "No answer submitted" in report_text
+    assert "Correct option:" in report_text
+    assert "A. Mitochondria" in report_text
+    assert "Correct answer:" in report_text
+    assert "True" in report_text
+    assert "EXPECTED_MARKER_SA" in report_text
+    assert "1.5 / 2 marks" in report_text
+    assert "Good partial answer." in report_text
+    assert "Missing clear energy phrasing." in report_text
+    assert "MARKING_MARKER_ATP" in report_text
+    assert "SECRET_MARKER_SA" in report_text
+
+    print("Student submission and evaluation report UI test passed!")
+
+
+def test_student_submission_incomplete_on_gemini_failure():
+    result = _sample_exam_result()
+    at = AppTest.from_file(APP_PATH)
+    at.session_state["exam_result"] = result
+    at.session_state["exam_filename"] = "biology_ch1.pdf"
+    at.session_state["exam_config_signature"] = build_config_signature(
+        filename=None,
+        file_size=None,
+        topic_query=DEFAULT_TOPIC_QUERY,
+        difficulty=Difficulty.MEDIUM,
+        question_types=[
+            QuestionType.MCQ,
+            QuestionType.TRUE_FALSE,
+            QuestionType.SHORT_ANSWER,
+        ],
+        num_questions=5,
+        top_k=6,
+    )
+    at.run(timeout=15)
+
+    at.radio(key="student_answer_0_Q1").set_value("A")
+    at.text_area(key="student_answer_0_Q3").set_value("ATP production.")
+
+    submit_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    with patch(
+        "src.evaluation.evaluator.invoke_structured",
+        side_effect=RuntimeError("503 Service unavailable"),
+    ), patch("src.evaluation.evaluator.get_gemini_client") as mock_client:
+        mock_client.return_value.model = "mock-gemini"
+        submit_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    assert len(at.tabs) == 2
+    report_text = _collect_rendered_text(at.tabs[1])
+    assert "incomplete evaluation" in report_text.lower()
+    assert "no marks were awarded for failed questions" in report_text.lower()
+    assert "Evaluation Failed" in report_text
+    assert "Percentage: Incomplete" in report_text
+    print("Incomplete evaluation failure UI test passed!")
+
+
+def _sample_second_exam_result() -> ExamResult:
+    request = ExamGenerationRequest(
+        topic_query="neural networks",
+        difficulty=Difficulty.EASY,
+        question_types=[
+            QuestionType.MCQ,
+            QuestionType.TRUE_FALSE,
+            QuestionType.SHORT_ANSWER,
+        ],
+        num_questions=3,
+        top_k=6,
+    )
+    questions = [
+        Question(
+            question_id="N1",
+            question_type=QuestionType.MCQ,
+            difficulty=Difficulty.EASY,
+            question_text="What does a neuron compute before activation?",
+            marks=1,
+            correct_answer="B",
+            explanation="Weighted sum plus bias.",
+            options=[
+                MCQOption(label="A", text="Matrix inverse"),
+                MCQOption(label="B", text="Weighted sum"),
+                MCQOption(label="C", text="Sort order"),
+                MCQOption(label="D", text="File hash"),
+            ],
+            source_references=[SourceReference(source="ml_ch2.txt", page=None, chunk_id="C1")],
+        ),
+        Question(
+            question_id="N2",
+            question_type=QuestionType.TRUE_FALSE,
+            difficulty=Difficulty.EASY,
+            question_text="ReLU outputs zero for negative inputs.",
+            marks=1,
+            correct_answer="True",
+            explanation="ReLU(x) = max(0, x).",
+            source_references=[SourceReference(source="ml_ch2.txt", page=None, chunk_id="C1")],
+        ),
+        Question(
+            question_id="N3",
+            question_type=QuestionType.SHORT_ANSWER,
+            difficulty=Difficulty.EASY,
+            question_text="Define an epoch in training.",
+            marks=2,
+            correct_answer="One full pass through the training dataset.",
+            expected_answer="One full pass through the training dataset.",
+            explanation="An epoch processes every training sample once.",
+            marking_points=[
+                MarkingPoint(point="States full pass", marks=1),
+                MarkingPoint(point="References training dataset", marks=1),
+            ],
+            source_references=[SourceReference(source="ml_ch2.txt", page=None, chunk_id="C2")],
+        ),
+    ]
+    return ExamResult(
+        request=request,
+        questions=questions,
+        total_marks=4.0,
+        insufficient_context=False,
+        retrieved_sources=[SourceReference(source="ml_ch2.txt", page=None)],
+        model_name="mock-gemini",
+    )
+
+
+def _sample_short_answer_only_exam_result() -> ExamResult:
+    request = ExamGenerationRequest(
+        topic_query="photosynthesis",
+        difficulty=Difficulty.MEDIUM,
+        question_types=[QuestionType.SHORT_ANSWER],
+        num_questions=2,
+        top_k=4,
+    )
+    questions = [
+        Question(
+            question_id="S1",
+            question_type=QuestionType.SHORT_ANSWER,
+            difficulty=Difficulty.MEDIUM,
+            question_text="What gas is absorbed during photosynthesis?",
+            marks=2,
+            correct_answer="Carbon dioxide is absorbed during photosynthesis.",
+            expected_answer="Carbon dioxide is absorbed during photosynthesis.",
+            explanation="Plants take in CO2 through stomata.",
+            marking_points=[
+                MarkingPoint(point="Identifies carbon dioxide", marks=1),
+                MarkingPoint(point="Links it to photosynthesis", marks=1),
+            ],
+            source_references=[SourceReference(source="bio.txt", page=None, chunk_id="C1")],
+        ),
+        Question(
+            question_id="S2",
+            question_type=QuestionType.SHORT_ANSWER,
+            difficulty=Difficulty.MEDIUM,
+            question_text="What gas is released as a byproduct?",
+            marks=2,
+            correct_answer="Oxygen is released as a byproduct.",
+            expected_answer="Oxygen is released as a byproduct.",
+            explanation="Light reactions split water and release O2.",
+            marking_points=[
+                MarkingPoint(point="Identifies oxygen", marks=1),
+                MarkingPoint(point="Calls it a byproduct", marks=1),
+            ],
+            source_references=[SourceReference(source="bio.txt", page=None, chunk_id="C2")],
+        ),
+    ]
+    return ExamResult(
+        request=request,
+        questions=questions,
+        total_marks=4.0,
+        insufficient_context=False,
+        retrieved_sources=[SourceReference(source="bio.txt", page=None)],
+        model_name="mock-gemini",
+    )
+
+
+def test_retry_after_gemini_failure_preserves_answers():
+    result = _sample_exam_result()
+    success_payload = GeminiBatchEvaluationPayload(
+        evaluations=[
+            GeminiShortAnswerGrade(
+                question_id="Q3",
+                marking_point_scores=[
+                    GeminiMarkingPointScore(
+                        point="MARKING_MARKER_ATP: Mentions ATP",
+                        awarded_marks=1.0,
+                        met=True,
+                        feedback="Covered ATP.",
+                    ),
+                    GeminiMarkingPointScore(
+                        point="MARKING_MARKER_ENERGY: Mentions energy",
+                        awarded_marks=1.0,
+                        met=True,
+                        feedback="Covered energy.",
+                    ),
+                ],
+                awarded_marks=2.0,
+                feedback="Full marks on retry.",
+                deduction_explanation=None,
+            )
+        ]
+    )
+
+    at = AppTest.from_file(APP_PATH)
+    at.session_state["exam_result"] = result
+    at.session_state["exam_filename"] = "biology_ch1.pdf"
+    at.session_state["exam_config_signature"] = build_config_signature(
+        filename=None,
+        file_size=None,
+        topic_query=DEFAULT_TOPIC_QUERY,
+        difficulty=Difficulty.MEDIUM,
+        question_types=[
+            QuestionType.MCQ,
+            QuestionType.TRUE_FALSE,
+            QuestionType.SHORT_ANSWER,
+        ],
+        num_questions=5,
+        top_k=6,
+    )
+    at.run(timeout=15)
+
+    at.radio(key="student_answer_0_Q1").set_value("A")
+    at.radio(key="student_answer_0_Q2").set_value("True")
+    at.text_area(key="student_answer_0_Q3").set_value("Mitochondria make ATP energy.")
+
+    # First submission fails in Gemini.
+    submit_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    with patch(
+        "src.evaluation.evaluator.invoke_structured",
+        side_effect=RuntimeError("503 Service unavailable"),
+    ), patch("src.evaluation.evaluator.get_gemini_client") as mock_client:
+        mock_client.return_value.model = "mock-gemini"
+        submit_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    assert len(at.tabs) == 2
+    failed_report_text = _collect_rendered_text(at.tabs[1])
+    assert "incomplete evaluation" in failed_report_text.lower()
+    assert "Percentage: Incomplete" in failed_report_text
+    assert at.session_state["evaluation_report"].is_complete is False
+    assert at.session_state["evaluation_report"].percentage is None
+
+    # Verify previously entered MCQ, True/False, and Short Answer values remain populated.
+    assert at.radio(key="student_answer_0_Q1").value == "A"
+    assert at.radio(key="student_answer_0_Q2").value == "True"
+    assert at.text_area(key="student_answer_0_Q3").value == "Mitochondria make ATP energy."
+
+    # Second submission succeeds with the preserved answers.
+    retry_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    with patch(
+        "src.evaluation.evaluator.invoke_structured",
+        return_value=success_payload,
+    ) as mock_invoke, patch("src.evaluation.evaluator.get_gemini_client") as mock_client:
+        mock_client.return_value.model = "mock-gemini"
+        retry_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    mock_invoke.assert_called_once()
+    assert len(at.tabs) == 2
+    retry_report = at.session_state["evaluation_report"]
+    assert retry_report.is_complete is True
+    assert retry_report.total_awarded_marks == 4.0
+    assert retry_report.percentage == 100.0
+
+    retry_report_text = _collect_rendered_text(at.tabs[1])
+    assert "Evaluation complete!" in retry_report_text
+    assert "4 / 4 marks" in retry_report_text
+    assert "100.0%" in retry_report_text
+    assert "Full marks on retry." in retry_report_text
+    print("Retry after Gemini failure UI test passed!")
+
+
+def test_new_exam_generation_resets_answers_and_report():
+    first_exam = _sample_exam_result()
+    second_exam = _sample_second_exam_result()
+    first_eval_payload = GeminiBatchEvaluationPayload(
+        evaluations=[
+            GeminiShortAnswerGrade(
+                question_id="Q3",
+                marking_point_scores=[
+                    GeminiMarkingPointScore(
+                        point="MARKING_MARKER_ATP: Mentions ATP",
+                        awarded_marks=1.0,
+                        met=True,
+                        feedback="Covered ATP.",
+                    ),
+                    GeminiMarkingPointScore(
+                        point="MARKING_MARKER_ENERGY: Mentions energy",
+                        awarded_marks=1.0,
+                        met=True,
+                        feedback="Covered energy.",
+                    ),
+                ],
+                awarded_marks=2.0,
+                feedback="Great.",
+            )
+        ]
+    )
+
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    at.file_uploader(key="chapter_uploader").set_value(
+        ("biology_ch1.txt", b"Mitochondria produce ATP.", "text/plain")
+    )
+
+    # First exam generation.
+    with patch(
+        "src.ui.exam_ui.run_exam_generation_pipeline", return_value=first_exam
+    ) as mock_gen_1:
+        at.button(key="generate_exam_button").click().run(timeout=15)
+
+    assert not at.exception
+    mock_gen_1.assert_called_once()
+    assert at.session_state["exam_version"] == 1
+    assert len(at.tabs) == 0
+
+    # Submit answers for the first exam.
+    at.radio(key="student_answer_1_Q1").set_value("A")
+    at.radio(key="student_answer_1_Q2").set_value("True")
+    at.text_area(key="student_answer_1_Q3").set_value("ATP energy.")
+
+    submit_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    with patch(
+        "src.evaluation.evaluator.invoke_structured", return_value=first_eval_payload
+    ), patch("src.evaluation.evaluator.get_gemini_client") as mock_client:
+        mock_client.return_value.model = "mock-gemini"
+        submit_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    assert len(at.tabs) == 2
+    assert at.session_state["evaluation_report"] is not None
+    assert at.session_state["student_answers"]["Q1"] == "A"
+
+    # Second exam generation replaces the exam and resets submission state.
+    at.file_uploader(key="chapter_uploader").set_value(
+        ("ml_ch2.txt", b"Neural networks use weighted sums.", "text/plain")
+    )
+    with patch(
+        "src.ui.exam_ui.run_exam_generation_pipeline", return_value=second_exam
+    ) as mock_gen_2:
+        at.button(key="generate_exam_button").click().run(timeout=15)
+
+    assert not at.exception
+    mock_gen_2.assert_called_once()
+    assert at.session_state["exam_version"] == 2
+    assert at.session_state["evaluation_report"] is None
+    assert at.session_state["student_answers"] == {}
+    assert "student_answer_1_Q1" not in at.session_state
+    assert "student_answer_1_Q2" not in at.session_state
+    assert "student_answer_1_Q3" not in at.session_state
+
+    # Old Evaluation Report tab is gone.
+    assert len(at.tabs) == 0
+
+    # New exam has fresh, empty input state.
+    assert at.radio(key="student_answer_2_N1").value is None
+    assert at.radio(key="student_answer_2_N2").value is None
+    assert at.text_area(key="student_answer_2_N3").value == ""
+    print("New exam generation reset UI test passed!")
+
+
+def test_short_answer_only_zero_evaluated_marks_ui():
+    sa_exam = _sample_short_answer_only_exam_result()
+    at = AppTest.from_file(APP_PATH)
+    at.session_state["exam_result"] = sa_exam
+    at.session_state["exam_filename"] = "bio.txt"
+    at.session_state["exam_config_signature"] = build_config_signature(
+        filename=None,
+        file_size=None,
+        topic_query=DEFAULT_TOPIC_QUERY,
+        difficulty=Difficulty.MEDIUM,
+        question_types=[QuestionType.SHORT_ANSWER],
+        num_questions=2,
+        top_k=4,
+    )
+    at.run(timeout=15)
+
+    at.text_area(key="student_answer_0_S1").set_value("Carbon dioxide.")
+    at.text_area(key="student_answer_0_S2").set_value("Oxygen.")
+
+    submit_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    with patch(
+        "src.evaluation.evaluator.invoke_structured",
+        side_effect=RuntimeError("503 Service unavailable"),
+    ), patch("src.evaluation.evaluator.get_gemini_client") as mock_client:
+        mock_client.return_value.model = "mock-gemini"
+        submit_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    assert len(at.tabs) == 2
+    report = at.session_state["evaluation_report"]
+    assert report.is_complete is False
+    assert report.evaluated_max_marks == 0.0
+    assert report.total_awarded_marks == 0.0
+    assert report.percentage is None
+
+    report_text = _collect_rendered_text(at.tabs[1])
+    assert "Graded Score: 0 / 0 marks" in report_text
+    assert "Percentage: Incomplete" in report_text
+    assert "incomplete evaluation" in report_text.lower()
+    print("Short Answer-only zero evaluated marks UI test passed!")
+
+
+def test_submission_validation_error_does_not_create_report():
+    result = _sample_exam_result()
+    at = AppTest.from_file(APP_PATH)
+    at.session_state["exam_result"] = result
+    at.session_state["exam_filename"] = "biology_ch1.pdf"
+    at.session_state["exam_config_signature"] = build_config_signature(
+        filename=None,
+        file_size=None,
+        topic_query=DEFAULT_TOPIC_QUERY,
+        difficulty=Difficulty.MEDIUM,
+        question_types=[
+            QuestionType.MCQ,
+            QuestionType.TRUE_FALSE,
+            QuestionType.SHORT_ANSWER,
+        ],
+        num_questions=5,
+        top_k=6,
+    )
+    at.run(timeout=15)
+
+    submit_buttons = [b for b in at.button if "Submit & Evaluate" in b.label]
+    with patch(
+        "src.evaluation.evaluator.evaluate_exam_submission",
+        side_effect=ValueError("Submission contains unknown question_id(s): Q99."),
+    ) as mock_eval:
+        submit_buttons[0].click().run(timeout=15)
+
+    assert not at.exception
+    mock_eval.assert_called_once()
+    assert at.session_state["evaluation_report"] is None
+    assert len(at.tabs) == 0
+    assert any("unknown question_id" in err.value.lower() for err in at.error)
+    print("Submission validation error handling UI test passed!")
+
+
 if __name__ == "__main__":
     test_app_imports_and_starts_cleanly()
     test_generate_without_file_shows_error()
     test_pipeline_integrates_existing_backend()
-    test_session_state_and_answer_key_separation()
+    test_student_preview_before_submission_has_no_tabs_or_answers()
     test_formatting_and_error_handling()
+    test_student_submission_and_evaluation_report_ui()
+    test_student_submission_incomplete_on_gemini_failure()
+    test_retry_after_gemini_failure_preserves_answers()
+    test_new_exam_generation_resets_answers_and_report()
+    test_short_answer_only_zero_evaluated_marks_ui()
+    test_submission_validation_error_does_not_create_report()
     print("All UI tests passed!")
